@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,6 +110,8 @@ func ptr[T any](v T) *T { return &v }
 
 func TestPurgeAPIKey(t *testing.T) {
 	now := time.Now().UTC()
+	oldStart := processStart
+	t.Cleanup(func() { processStart = oldStart })
 	var deleted []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -151,6 +154,47 @@ func TestPurgeAPIKey(t *testing.T) {
 	k = mk(now.Add(-time.Second))
 	if err := adopt(ctx, log, fake.NewClientBuilder().WithScheme(scheme).WithObjects(k).Build(), nil, k, creds); err != nil || len(deleted) != 0 {
 		t.Errorf("a create of this process must not purge: %v %v", err, deleted)
+	}
+}
+
+func TestPurgeAPIKeyRefusesAmbiguousMatches(t *testing.T) {
+	requireRedTests(t, "purge deletes every matching API key instead of refusing an ambiguous match")
+
+	now := time.Now().UTC()
+	pending := now.Add(-time.Minute)
+	created := now.Add(-30 * time.Second)
+	var deletes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/iam/v2/api-keys" && r.URL.Query().Get("spec.owner") == "sa-1":
+			_, _ = w.Write([]byte(`{"data":[` +
+				`{"id":"KEY-1","spec":{"display_name":"k","owner":{"id":"sa-1"}},"metadata":{"created_at":"` + created.Format(time.RFC3339Nano) + `"}},` +
+				`{"id":"KEY-2","spec":{"display_name":"k","owner":{"id":"sa-1"}},"metadata":{"created_at":"` + created.Format(time.RFC3339Nano) + `"}}],"metadata":{"next":""}}`))
+		case r.Method == http.MethodDelete:
+			deletes.Add(1)
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.String(), http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	creds := map[string]string{"cloud_api_key": "k", "cloud_api_secret": "s", "endpoint": srv.URL}
+	scheme := runtime.NewScheme()
+	_ = v1alpha1.SchemeBuilder.AddToScheme(scheme)
+	k := &v1alpha1.APIKey{ObjectMeta: metav1.ObjectMeta{Name: "k"}}
+	k.Spec.ForProvider.DisplayName = ptr("k")
+	k.Spec.ForProvider.Owner = []v1alpha1.OwnerParameters{{ID: ptr("sa-1"), APIVersion: ptr("iam/v2")}}
+	meta.SetExternalCreatePending(k, pending)
+
+	oldStart := processStart
+	t.Cleanup(func() { processStart = oldStart })
+	processStart = now
+
+	err := adopt(context.Background(), logging.NewNopLogger(), fake.NewClientBuilder().WithScheme(scheme).WithObjects(k).Build(), nil, k, creds)
+	if err == nil {
+		t.Error("adopt accepted an ambiguous purge match; want an error")
+	}
+	if n := deletes.Load(); n != 0 {
+		t.Errorf("adopt performed %d DELETE(s); want no deletes when it cannot tell the keys apart", n)
 	}
 }
 
