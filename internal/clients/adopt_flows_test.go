@@ -189,15 +189,14 @@ func TestAdoptSkipsWhenOperationRunning(t *testing.T) {
 func TestListAllPagination(t *testing.T) {
 	var mu sync.Mutex
 	var paths []string
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		paths = append(paths, r.URL.Path+"?"+r.URL.RawQuery)
 		mu.Unlock()
 		switch r.URL.Query().Get("page") {
 		case "":
-			_, _ = w.Write([]byte(`{"data":[{"id":"env-1","display_name":"one"}],"metadata":{"next":"` +
-				srv.URL + `/org/v2/environments?page=2"}}`))
+			// Another host: listAll must keep the page path and query but use its own base.
+			_, _ = w.Write([]byte(`{"data":[{"id":"env-1","display_name":"one"}],"metadata":{"next":"http://127.0.0.1:1/org/v2/environments?page=2"}}`))
 		case "2":
 			_, _ = w.Write([]byte(`{"data":[{"id":"env-2","display_name":"two"}],"metadata":{"next":""}}`))
 		default:
@@ -221,7 +220,16 @@ func TestListAllPagination(t *testing.T) {
 }
 
 func TestDeleteItemStatus(t *testing.T) {
+	var mu sync.Mutex
+	var methods []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		methods = append(methods, r.Method)
+		mu.Unlock()
+		if r.Method != http.MethodDelete {
+			http.Error(w, "unexpected "+r.Method, http.StatusBadRequest)
+			return
+		}
 		switch r.URL.Path {
 		case "/missing":
 			w.WriteHeader(http.StatusNotFound)
@@ -238,5 +246,10 @@ func TestDeleteItemStatus(t *testing.T) {
 	}
 	if err := deleteItem(context.Background(), srv.Client(), srv.URL, "/error", "k", "s"); err == nil {
 		t.Error("DELETE 500 = nil, want an error")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(methods) != 2 || methods[0] != http.MethodDelete || methods[1] != http.MethodDelete {
+		t.Errorf("methods = %v, want both requests to use DELETE", methods)
 	}
 }
